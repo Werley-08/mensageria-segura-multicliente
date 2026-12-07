@@ -1,6 +1,7 @@
 import java.io.*;
 import java.security.*;
 import java.util.*;
+import javax.net.ssl.SSLSocket;
 
 public final class TestesSeguranca {
     private static int realizados = 0;
@@ -55,6 +56,31 @@ public final class TestesSeguranca {
         registro[0] ^= 1;
         validar(!Criptografia.verificar(rsa.getPublic(), registro, assinatura),
                 "RSA-PSS rejeita alteração no registro");
+        if (args.length > 0) {
+            int porta = args.length > 1 ? Integer.parseInt(args[1]) : 5555;
+            byte[] hello = java.nio.ByteBuffer.allocate(49).put(Protocolo.HELLO)
+                    .put(Protocolo.uuidBytes(a)).put(pka).array();
+            testarRejeicaoGoogle(args[0], porta, hello, "Servidor rejeita HELLO sem ID Token");
+            byte[] tokenInvalido = Protocolo.montar(Protocolo.AUTH_TOKEN, new byte[]{'a', '.', 'b', '.', 'c'});
+            testarRejeicaoGoogle(args[0], porta, tokenInvalido, "Servidor rejeita ID Token inválido");
+        }
         System.out.println("\n" + realizados + " testes aprovados.");
+    }
+
+    private static void testarRejeicaoGoogle(String host, int porta, byte[] frame, String nome) throws Exception {
+        try (SSLSocket socket = (SSLSocket) Cliente.fabricaTls().createSocket(host, porta)) {
+            socket.setSoTimeout(10000);
+            var parametros = socket.getSSLParameters();
+            parametros.setProtocols(new String[]{"TLSv1.3"});
+            parametros.setEndpointIdentificationAlgorithm("HTTPS");
+            socket.setSSLParameters(parametros);
+            socket.startHandshake();
+            var entrada = new DataInputStream(socket.getInputStream());
+            var saida = new DataOutputStream(socket.getOutputStream());
+            if (Protocolo.ler(entrada)[0] != Protocolo.AUTH_CHALLENGE)
+                throw new AssertionError("Servidor não iniciou o fluxo de autenticação Google");
+            Protocolo.enviar(saida, frame);
+            validar(entrada.read() == -1, nome);
+        }
     }
 }

@@ -9,7 +9,7 @@ final class Protocolo {
     static final int MAX_FRAME = 16_384;
     static final int MAX_TEXTO = 4096;
     static final byte HELLO = 1, HELLO_ACK = 2, PEER_ONLINE = 3,
-                      E2E = 4, PEER_OFFLINE = 5;
+                      E2E = 4, PEER_OFFLINE = 5, AUTH_CHALLENGE = 6, AUTH_TOKEN = 7, AUTH_OK = 8;
     static final int TAMANHO_E2E_MINIMO = 1 + 12 + 16 + 16 + 8 + 16;
 
     static byte[] ler(DataInputStream in) throws IOException {

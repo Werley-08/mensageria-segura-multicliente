@@ -1,18 +1,26 @@
 import java.io.*;
 import java.net.*;
 import java.nio.ByteBuffer;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.*;
 import java.security.*;
 import java.security.cert.X509Certificate;
 import java.util.*;
+import java.util.concurrent.Semaphore;
+import javax.net.ssl.KeyManagerFactory;
+import javax.net.ssl.SSLContext;
+import javax.net.ssl.SSLServerSocket;
+import javax.net.ssl.SSLSocket;
 
 public final class Servidor {
     private static final int MAX_CLIENTES = 100;
     private final Map<UUID, Sessao> sessoes = new HashMap<>();
     private final PrivateKey chaveRsa;
     private final X509Certificate certificado;
+    private final IdentidadeGoogle.Validador google;
 
-    private Servidor(String arquivoPkcs12, String senha) throws Exception {
+    private Servidor(String arquivoPkcs12, String senha, String googleClientId) throws Exception {
+        google = new IdentidadeGoogle.Validador(googleClientId);
         KeyStore ks = KeyStore.getInstance("PKCS12");
         try (InputStream in = Files.newInputStream(Path.of(arquivoPkcs12))) {
             ks.load(in, senha.toCharArray());
@@ -31,39 +39,75 @@ public final class Servidor {
             System.err.println("Defina RELAY_KEYSTORE_PASSWORD antes de iniciar o servidor.");
             return;
         }
-        new Servidor(keystore, senha).executar(porta);
+        String arquivoTls = System.getenv("RELAY_TLS_KEYSTORE");
+        String senhaTls = System.getenv("RELAY_TLS_KEYSTORE_PASSWORD");
+        if (arquivoTls == null || arquivoTls.isBlank() || senhaTls == null || senhaTls.isBlank())
+            throw new IllegalArgumentException("Defina RELAY_TLS_KEYSTORE e RELAY_TLS_KEYSTORE_PASSWORD.");
+
+        KeyStore chavesTls = KeyStore.getInstance("PKCS12");
+        try (InputStream in = Files.newInputStream(Path.of(arquivoTls))) {
+            chavesTls.load(in, senhaTls.toCharArray());
+        }
+        KeyManagerFactory chaves = KeyManagerFactory.getInstance(KeyManagerFactory.getDefaultAlgorithm());
+        chaves.init(chavesTls, senhaTls.toCharArray());
+        SSLContext tls = SSLContext.getInstance("TLSv1.3");
+        tls.init(chaves.getKeyManagers(), null, null);
+        new Servidor(keystore, senha, System.getenv("GOOGLE_OAUTH_CLIENT_ID")).executar(porta, tls);
     }
 
-    private void executar(int porta) throws IOException {
-        try (ServerSocket servidor = new ServerSocket(porta)) {
-            System.out.println("Servidor relay em TCP " + porta + " (máximo " + MAX_CLIENTES + " clientes).");
+    private void executar(int porta, SSLContext tls) throws IOException {
+        Semaphore conexoes = new Semaphore(MAX_CLIENTES + 20);
+        try (SSLServerSocket servidor = (SSLServerSocket) tls.getServerSocketFactory().createServerSocket(porta)) {
+            servidor.setEnabledProtocols(new String[]{"TLSv1.3"});
+            System.out.println("Servidor relay com TLS 1.3 na porta " + porta + " (máximo " + MAX_CLIENTES + " clientes).");
             while (true) {
-                Socket socket = servidor.accept();
-                Thread t = new Thread(() -> atender(socket), "cliente-" + socket.getPort());
+                SSLSocket socket = (SSLSocket) servidor.accept();
+                if (!conexoes.tryAcquire()) {
+                    socket.close();
+                    continue;
+                }
+                Thread t = new Thread(() -> {
+                    try {
+                        atender(socket);
+                    } finally {
+                        conexoes.release();
+                    }
+                }, "cliente-" + socket.getPort());
                 t.setDaemon(true);
                 t.start();
             }
         }
     }
 
-    private void atender(Socket socket) {
+    private void atender(SSLSocket socket) {
         Sessao atual = null;
         try (socket;
              DataInputStream entrada = new DataInputStream(new BufferedInputStream(socket.getInputStream()));
              DataOutputStream saida = new DataOutputStream(new BufferedOutputStream(socket.getOutputStream()))) {
+            socket.setSoTimeout(10000);
+            socket.startHandshake();
+            String nonce = LoginGoogle.aleatorio();
+            Protocolo.enviar(saida, Protocolo.montar(Protocolo.AUTH_CHALLENGE, nonce.getBytes(StandardCharsets.US_ASCII)));
+            socket.setSoTimeout(210000);
+            byte[] autenticacao = Protocolo.ler(entrada);
+            if (autenticacao.length < 2 || autenticacao[0] != Protocolo.AUTH_TOKEN)
+                throw new IOException("ID Token Google obrigatório");
+            IdentidadeGoogle identidade = google.validar(
+                    new String(autenticacao, 1, autenticacao.length - 1, StandardCharsets.US_ASCII), nonce);
+            UUID id = UUID.randomUUID();
+            Protocolo.enviar(saida, Protocolo.montar(Protocolo.AUTH_OK, Protocolo.uuidBytes(id)));
             socket.setSoTimeout(10000);
             byte[] primeiro = Protocolo.ler(entrada);
             if (primeiro.length != 49 || primeiro[0] != Protocolo.HELLO)
                 throw new IOException("Handshake inicial inválido");
             ByteBuffer b = Protocolo.buffer(primeiro);
             b.get();
-            UUID id = Protocolo.lerUuid(b);
-            if (id.version() != 4) throw new IOException("É necessário UUID v4");
+            if (!id.equals(Protocolo.lerUuid(b))) throw new IOException("UUID diferente da sessão autenticada");
             byte[] pk = new byte[32]; b.get(pk);
             Criptografia.importarX25519(pk);
             byte[] saltHandshake = Criptografia.aleatorios(16);
             byte[] pkServidorEfemera = Criptografia.publicaRaw(Criptografia.gerarX25519().getPublic());
-            atual = new Sessao(id, pk, pkServidorEfemera, saltHandshake, socket, saida);
+            atual = new Sessao(id, identidade, pk, pkServidorEfemera, saltHandshake, socket, saida);
             synchronized (sessoes) {
                 if (sessoes.size() >= MAX_CLIENTES || sessoes.containsKey(id))
                     throw new IOException("Capacidade esgotada ou client_id duplicado");
@@ -132,14 +176,17 @@ public final class Servidor {
 
     private final class Sessao {
         final UUID id;
+        final IdentidadeGoogle identidade;
         final byte[] pk, pkServidorEfemera, saltHandshake;
         final Socket socket;
         final DataOutputStream saida;
         long seqAdmin = 0;
         volatile long seqRecv = -1;
 
-        Sessao(UUID id, byte[] pk, byte[] pkServidorEfemera, byte[] saltHandshake, Socket socket, DataOutputStream saida) {
+        Sessao(UUID id, IdentidadeGoogle identidade, byte[] pk, byte[] pkServidorEfemera,
+               byte[] saltHandshake, Socket socket, DataOutputStream saida) {
             this.id = id;
+            this.identidade = identidade;
             this.pk = pk.clone();
             this.pkServidorEfemera = pkServidorEfemera.clone();
             this.saltHandshake = saltHandshake.clone();
