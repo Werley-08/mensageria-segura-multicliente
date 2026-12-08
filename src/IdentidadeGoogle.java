@@ -14,36 +14,21 @@ import java.security.Signature;
 import java.security.spec.RSAPublicKeySpec;
 import java.time.Duration;
 import java.time.Instant;
-import java.time.Clock;
 import java.util.Base64;
 import java.util.HashMap;
 import java.util.Map;
 
 record IdentidadeGoogle(String sub, String email) {
     static final class Validador {
-        @FunctionalInterface
-        interface FonteJwks {
-            String obter() throws IOException, InterruptedException, GeneralSecurityException;
-        }
-
         private static final Base64.Decoder BASE64 = Base64.getUrlDecoder();
         private final String clientId;
-        private final Clock relogio;
-        private final FonteJwks fonte;
         private Map<String, PublicKey> chaves = Map.of();
         private Instant atualizarDepois = Instant.EPOCH;
 
         Validador(String clientId) {
-            this(clientId, Clock.systemUTC(), Validador::buscarJwks);
-        }
-
-        // Permite testar JWTs assinados com chaves fictícias sem chamar o Google.
-        Validador(String clientId, Clock relogio, FonteJwks fonte) {
             if (clientId == null || clientId.isBlank())
                 throw new IllegalArgumentException("Defina GOOGLE_OAUTH_CLIENT_ID no servidor.");
             this.clientId = clientId;
-            this.relogio = relogio;
-            this.fonte = fonte;
         }
 
         IdentidadeGoogle validar(String token, String nonce) throws GeneralSecurityException {
@@ -59,7 +44,7 @@ record IdentidadeGoogle(String sub, String email) {
 
                 JsonObject dados = lerParte(partes[1]);
                 String emissor = texto(dados, "iss");
-                long agora = relogio.instant().getEpochSecond();
+                long agora = Instant.now().getEpochSecond();
                 long emitido = dados.getAsJsonPrimitive("iat").getAsBigDecimal().longValueExact();
                 long expira = dados.getAsJsonPrimitive("exp").getAsBigDecimal().longValueExact();
                 var emailVerificado = dados.getAsJsonPrimitive("email_verified");
@@ -81,8 +66,8 @@ record IdentidadeGoogle(String sub, String email) {
 
         private synchronized PublicKey chave(String kid)
                 throws IOException, InterruptedException, GeneralSecurityException {
-            if (!relogio.instant().isBefore(atualizarDepois)) {
-                var jwks = JsonParser.parseString(fonte.obter()).getAsJsonObject().getAsJsonArray("keys");
+            if (!Instant.now().isBefore(atualizarDepois)) {
+                var jwks = JsonParser.parseString(buscarJwks()).getAsJsonObject().getAsJsonArray("keys");
                 Map<String, PublicKey> novas = new HashMap<>();
                 KeyFactory rsa = KeyFactory.getInstance("RSA");
                 for (var item : jwks) {
@@ -94,7 +79,7 @@ record IdentidadeGoogle(String sub, String email) {
                     novas.put(texto(jwk, "kid"), rsa.generatePublic(new RSAPublicKeySpec(n, e)));
                 }
                 chaves = Map.copyOf(novas);
-                atualizarDepois = relogio.instant().plusSeconds(300);
+                atualizarDepois = Instant.now().plusSeconds(300);
             }
             PublicKey chave = chaves.get(kid);
             if (chave == null) throw rejeitar();

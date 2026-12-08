@@ -1,5 +1,4 @@
 import java.io.*;
-import java.net.Socket;
 import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
@@ -10,10 +9,8 @@ import java.security.cert.X509Certificate;
 import java.util.*;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicBoolean;
-import javax.net.ssl.SSLContext;
 import javax.net.ssl.SSLSocket;
 import javax.net.ssl.SSLSocketFactory;
-import javax.net.ssl.TrustManagerFactory;
 
 public final class Cliente {
     private UUID id;
@@ -23,7 +20,6 @@ public final class Cliente {
     private final X509Certificate certificadoPinado;
     private byte[] saltHandshake;
     private long ultimoSeqAdmin = -1;
-    private Socket socket;
     private DataOutputStream saida;
     private Auth auth;
 
@@ -57,35 +53,21 @@ public final class Cliente {
         }
     }
 
-    static SSLSocketFactory fabricaTls() throws Exception {
-        String arquivo = System.getenv("RELAY_TLS_TRUSTSTORE");
-        if (arquivo == null || arquivo.isBlank()) return (SSLSocketFactory) SSLSocketFactory.getDefault();
-        String senha = System.getenv("RELAY_TLS_TRUSTSTORE_PASSWORD");
-        if (senha == null || senha.isBlank())
-            throw new IllegalArgumentException("Defina RELAY_TLS_TRUSTSTORE_PASSWORD.");
-        KeyStore confianca = KeyStore.getInstance("PKCS12");
-        try (InputStream in = Files.newInputStream(Path.of(arquivo))) {
-            confianca.load(in, senha.toCharArray());
-        }
-        TrustManagerFactory gestores = TrustManagerFactory.getInstance(TrustManagerFactory.getDefaultAlgorithm());
-        gestores.init(confianca);
-        SSLContext tls = SSLContext.getInstance("TLSv1.3");
-        tls.init(null, gestores.getTrustManagers(), null);
-        return tls.getSocketFactory();
-    }
-
     private void executar(String host, int porta) throws Exception {
-        try (SSLSocket s = (SSLSocket) fabricaTls().createSocket(host, porta);
+        try (SSLSocket s = (SSLSocket) SSLSocketFactory.getDefault().createSocket(host, porta);
              DataInputStream entrada = new DataInputStream(new BufferedInputStream(s.getInputStream()));
              DataOutputStream out = new DataOutputStream(new BufferedOutputStream(s.getOutputStream()));
              Scanner terminal = new Scanner(System.in, java.nio.charset.StandardCharsets.UTF_8)) {
-            socket = s;
             saida = out;
             s.setSoTimeout(10000);
             Tls.configurar(s);
             s.startHandshake();
             System.out.println("Canal estabelecido: " + s.getSession().getProtocol()
                     + " / " + s.getSession().getCipherSuite());
+            X509Certificate certificadoTls = (X509Certificate) s.getSession().getPeerCertificates()[0];
+            System.out.println("Servidor TLS verificado: " + host);
+            System.out.println("Certificado emitido por: " + certificadoTls.getIssuerX500Principal());
+            System.out.println("Certificado válido até: " + certificadoTls.getNotAfter().toInstant());
             byte[] desafio = Protocolo.ler(entrada);
             if (desafio.length != 44 || desafio[0] != Protocolo.AUTH_CHALLENGE)
                 throw new IOException("Desafio de autenticação inválido.");

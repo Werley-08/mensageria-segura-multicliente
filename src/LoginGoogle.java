@@ -20,11 +20,6 @@ import java.util.concurrent.TimeUnit;
 import java.util.stream.Collectors;
 
 final class LoginGoogle {
-    public static void main(String[] args) throws Exception {
-        autenticar(aleatorio());
-        System.out.println("Login Google concluído. O cliente recebeu um ID Token.");
-    }
-
     static String autenticar(String nonce) throws Exception {
         String clientId = System.getenv("GOOGLE_OAUTH_CLIENT_ID");
         if (clientId == null || clientId.isBlank())

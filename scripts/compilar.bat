@@ -9,6 +9,8 @@ if not exist out\gson-2.13.2.jar (
   move /y out\gson-2.13.2.jar.tmp out\gson-2.13.2.jar >nul
   if errorlevel 1 exit /b 1
 )
+rem Remove apenas classes geradas para nao manter classes de fontes excluidos.
+del /q "out\*.class" >nul 2>&1
 javac --release 21 -encoding UTF-8 -cp out\gson-2.13.2.jar -d out src\*.java
 if errorlevel 1 exit /b 1
 echo Compilacao concluida.
