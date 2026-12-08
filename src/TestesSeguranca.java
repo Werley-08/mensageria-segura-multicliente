@@ -70,10 +70,7 @@ public final class TestesSeguranca {
     private static void testarRejeicaoGoogle(String host, int porta, byte[] frame, String nome) throws Exception {
         try (SSLSocket socket = (SSLSocket) Cliente.fabricaTls().createSocket(host, porta)) {
             socket.setSoTimeout(10000);
-            var parametros = socket.getSSLParameters();
-            parametros.setProtocols(new String[]{"TLSv1.3"});
-            parametros.setEndpointIdentificationAlgorithm("HTTPS");
-            socket.setSSLParameters(parametros);
+            Tls.configurar(socket);
             socket.startHandshake();
             var entrada = new DataInputStream(socket.getInputStream());
             var saida = new DataOutputStream(socket.getOutputStream());

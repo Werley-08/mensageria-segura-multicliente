@@ -7,7 +7,6 @@ import java.security.*;
 import java.security.cert.X509Certificate;
 import java.util.*;
 import java.util.concurrent.Semaphore;
-import javax.net.ssl.KeyManagerFactory;
 import javax.net.ssl.SSLContext;
 import javax.net.ssl.SSLServerSocket;
 import javax.net.ssl.SSLSocket;
@@ -44,21 +43,14 @@ public final class Servidor {
         if (arquivoTls == null || arquivoTls.isBlank() || senhaTls == null || senhaTls.isBlank())
             throw new IllegalArgumentException("Defina RELAY_TLS_KEYSTORE e RELAY_TLS_KEYSTORE_PASSWORD.");
 
-        KeyStore chavesTls = KeyStore.getInstance("PKCS12");
-        try (InputStream in = Files.newInputStream(Path.of(arquivoTls))) {
-            chavesTls.load(in, senhaTls.toCharArray());
-        }
-        KeyManagerFactory chaves = KeyManagerFactory.getInstance(KeyManagerFactory.getDefaultAlgorithm());
-        chaves.init(chavesTls, senhaTls.toCharArray());
-        SSLContext tls = SSLContext.getInstance("TLSv1.3");
-        tls.init(chaves.getKeyManagers(), null, null);
+        SSLContext tls = Tls.servidor(Path.of(arquivoTls), senhaTls.toCharArray());
         new Servidor(keystore, senha, System.getenv("GOOGLE_OAUTH_CLIENT_ID")).executar(porta, tls);
     }
 
     private void executar(int porta, SSLContext tls) throws IOException {
         Semaphore conexoes = new Semaphore(MAX_CLIENTES + 20);
         try (SSLServerSocket servidor = (SSLServerSocket) tls.getServerSocketFactory().createServerSocket(porta)) {
-            servidor.setEnabledProtocols(new String[]{"TLSv1.3"});
+            Tls.configurar(servidor);
             System.out.println("Servidor relay com TLS 1.3 na porta " + porta + " (máximo " + MAX_CLIENTES + " clientes).");
             while (true) {
                 SSLSocket socket = (SSLSocket) servidor.accept();
@@ -86,6 +78,8 @@ public final class Servidor {
              DataOutputStream saida = new DataOutputStream(new BufferedOutputStream(socket.getOutputStream()))) {
             socket.setSoTimeout(10000);
             socket.startHandshake();
+            System.out.println("Canal TLS: " + socket.getSession().getProtocol()
+                    + " / " + socket.getSession().getCipherSuite());
             String nonce = LoginGoogle.aleatorio();
             Protocolo.enviar(saida, Protocolo.montar(Protocolo.AUTH_CHALLENGE, nonce.getBytes(StandardCharsets.US_ASCII)));
             socket.setSoTimeout(210000);
@@ -95,7 +89,7 @@ public final class Servidor {
             IdentidadeGoogle identidade = google.validar(
                     new String(autenticacao, 1, autenticacao.length - 1, StandardCharsets.US_ASCII), nonce);
             UUID id = UUID.randomUUID();
-            Protocolo.enviar(saida, Protocolo.montar(Protocolo.AUTH_OK, Protocolo.uuidBytes(id)));
+            Protocolo.enviar(saida, Protocolo.montarAuthOk(id, identidade));
             socket.setSoTimeout(10000);
             byte[] primeiro = Protocolo.ler(entrada);
             if (primeiro.length != 49 || primeiro[0] != Protocolo.HELLO)

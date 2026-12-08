@@ -10,7 +10,6 @@ import java.security.cert.X509Certificate;
 import java.util.*;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicBoolean;
-import javax.net.ssl.SSLParameters;
 import javax.net.ssl.SSLContext;
 import javax.net.ssl.SSLSocket;
 import javax.net.ssl.SSLSocketFactory;
@@ -26,6 +25,12 @@ public final class Cliente {
     private long ultimoSeqAdmin = -1;
     private Socket socket;
     private DataOutputStream saida;
+    private Auth auth;
+
+    // O token fica somente em memória e nunca faz parte de logs ou de PEER_ONLINE.
+    private record Auth(String idToken, IdentidadeGoogle identidade) {
+        @Override public String toString() { return "Auth[credenciais omitidas]"; }
+    }
 
     Cliente(String arquivoCertificado) throws Exception {
         efemero = Criptografia.gerarX25519();
@@ -77,12 +82,10 @@ public final class Cliente {
             socket = s;
             saida = out;
             s.setSoTimeout(10000);
-            SSLParameters parametros = s.getSSLParameters();
-            parametros.setProtocols(new String[]{"TLSv1.3"});
-            parametros.setEndpointIdentificationAlgorithm("HTTPS");
-            s.setSSLParameters(parametros);
+            Tls.configurar(s);
             s.startHandshake();
-            System.out.println("Canal estabelecido: " + s.getSession().getProtocol());
+            System.out.println("Canal estabelecido: " + s.getSession().getProtocol()
+                    + " / " + s.getSession().getCipherSuite());
             byte[] desafio = Protocolo.ler(entrada);
             if (desafio.length != 44 || desafio[0] != Protocolo.AUTH_CHALLENGE)
                 throw new IOException("Desafio de autenticação inválido.");
@@ -97,12 +100,10 @@ public final class Cliente {
             } catch (EOFException e) {
                 throw new IOException("O servidor encerrou a conexão durante a autenticação Google.", e);
             }
-            if (ok.length != 17 || ok[0] != Protocolo.AUTH_OK)
-                throw new IOException("Resposta de autenticação inválida.");
-            ByteBuffer sessao = Protocolo.buffer(ok);
-            sessao.get();
-            id = Protocolo.lerUuid(sessao);
-            if (id.version() != 4) throw new IOException("O servidor atribuiu um UUID inválido.");
+            Protocolo.SessaoAutenticada sessao = Protocolo.lerAuthOk(ok);
+            id = sessao.id();
+            auth = new Auth(token, sessao.identidade());
+            System.out.println("Login Google confirmado para: " + auth.identidade().email());
             s.setSoTimeout(10000);
             byte[] pk = Criptografia.publicaRaw(efemero.getPublic());
             byte[] hello = ByteBuffer.allocate(1 + 16 + 32).put(Protocolo.HELLO)
@@ -176,6 +177,7 @@ public final class Cliente {
         } finally {
             conectado.set(false);
             pares.clear();
+            auth = null;
         }
     }
 
