@@ -1,241 +1,131 @@
 # Mensageria Segura Multi-Cliente
 
-Sistema de mensagens multi-cliente com **criptografia ponta a ponta (E2E)** escrito em Java puro. O servidor funciona apenas como *relay*: autentica-se aos clientes, distribui as chaves públicas e encaminha os frames, mas não tem como decifrar o conteúdo das mensagens.
+Aplicação Java de terminal com criptografia ponta a ponta, TLS 1.3 e login Google por OpenID Connect. O servidor autentica usuários, distribui chaves públicas e encaminha mensagens. O conteúdo é cifrado e decifrado pelos clientes.
 
-Trabalho Prático 3 da disciplina de Segurança da Informação, na UFC.
+Projeto acadêmico dos Trabalhos Práticos 3 e 4 de Segurança da Informação.
 
-## Funcionalidades
+## Funcionamento
 
-- **Confidencialidade e integridade:** AES-128-GCM (AEAD) com tag de 16 bytes.
-- **Autenticidade do servidor:** certificado RSA autoassinado pinado no cliente e assinaturas RSA-PSS (SHA-256).
-- **Sigilo perfeito (forward secrecy):** chaves X25519 efêmeras (ECDHE) geradas a cada conexão.
-- **Derivação de chaves:** HKDF-SHA256 com chaves independentes por direção (`A2B` / `B2A`).
-- **Proteção contra replay:** `seq_no` monotônico por direção, validado pelo destinatário.
-- **Framing robusto:** prefixo de tamanho de 4 bytes big-endian. Frames inválidos encerram a conexão.
-- **Sem dependências externas:** usa apenas a API criptográfica padrão do JDK.
-
-## Arquitetura
-
-```mermaid
-sequenceDiagram
-    participant A as Cliente A
-    participant S as Servidor (relay)
-    participant B as Cliente B
-
-    A->>S: HELLO (client_id_A, pk_A)
-    S->>A: HELLO_ACK (pk_S, server.crt, salt, assinatura RSA-PSS)
-    B->>S: HELLO (client_id_B, pk_B)
-    S->>B: HELLO_ACK (pk_S, server.crt, salt, assinatura RSA-PSS)
-    S->>A: PEER_ONLINE (client_id_B, pk_B, salt_par) assinado
-    S->>B: PEER_ONLINE (client_id_A, pk_A, salt_par) assinado
-    Note over A,B: Ambos calculam Z_AB = X25519(sk, pk_peer) e derivam as chaves E2E
-    A->>S: E2E (frame cifrado para B)
-    S->>B: E2E (mesmos bytes, sem decifrar)
-    B->>S: E2E (frame cifrado para A)
-    S->>A: E2E (mesmos bytes, sem decifrar)
-```
-
-### Handshake
-
-1. O cliente gera um `client_id` (UUID v4) e um par X25519 efêmero, e envia `client_id (16B) || pk_cliente (32B, raw)`.
-2. O servidor responde com sua chave pública X25519 efêmera (`pk_S`), o certificado `server.crt`, um `salt` de 16 bytes e a assinatura RSA-PSS sobre
-   `H = SHA256(pk_S || pk_cliente || client_id || salt)`.
-3. O cliente compara o certificado recebido com o `server.crt` pinado localmente e verifica a assinatura. Se qualquer verificação falhar, a conexão é abortada.
-
-### Distribuição de chaves
-
-Sempre que um cliente se conecta, o servidor envia a ele as chaves públicas dos clientes já conectados e envia a chave do novo cliente a todos os outros, em mensagens `PEER_ONLINE`.
-
-Cada par de clientes recebe um **salt de 16 bytes exclusivo**, igual nas duas pontas. Isso permite que ambos derivem as mesmas chaves, já que o salt de handshake é individual de cada cliente.
-
-As mensagens administrativas (`PEER_ONLINE` e `PEER_OFFLINE`) são assinadas com RSA-PSS e incluem o destinatário, um contador (`seq_send`) e o salt do handshake, o que impede adulteração, redirecionamento e replay.
-
-### Derivação das chaves E2E
-
-```text
-Z_AB    = X25519(sk_A, pk_B)
-PRK     = HKDF-Extract(salt_par, Z_AB)
-Key_A2B = HKDF-Expand(PRK, "A2B", 16)
-Key_B2A = HKDF-Expand(PRK, "B2A", 16)
-```
-
-O papel `A` cabe ao cliente de menor UUID. O segredo `Z_AB` nunca é transmitido e é apagado da memória logo após a derivação.
-
-### Formato do frame E2E
-
-```text
-[tipo (1B)] [nonce (12B)] [sender_id (16B)] [recipient_id (16B)] [seq_no (8B)] [ciphertext + tag (16B)]
-```
-
-| Campo | Definição |
-|---|---|
-| `nonce` | `IV_base (4B, aleatório por direção) \|\| seq_no (8B, big-endian)` |
-| `AAD` | `sender_id \|\| recipient_id \|\| seq_no` |
-| `seq_no` | contador monotônico por direção, iniciando em 0 |
-
-O destinatário valida os identificadores, a consistência entre o nonce e o `seq_no`, o IV base da sessão, o anti-replay e a tag GCM. O contador de recebimento só é atualizado depois que a tag é validada.
-
-### Tipos de frame
-
-| Tipo | Valor | Direção | Conteúdo |
-|---|---|---|---|
-| `HELLO` | 1 | cliente → servidor | `client_id`, `pk_cliente` |
-| `HELLO_ACK` | 2 | servidor → cliente | `pk_S`, certificado, `salt`, assinatura |
-| `PEER_ONLINE` | 3 | servidor → cliente | `seq`, `peer_id`, `pk_peer`, `salt_par`, assinatura |
-| `E2E` | 4 | cliente ↔ cliente (via relay) | mensagem cifrada |
-| `PEER_OFFLINE` | 5 | servidor → cliente | `seq`, `peer_id`, assinatura |
-
-Cada frame é precedido por 4 bytes big-endian com seu tamanho.
-
-## Estruturas de dados
-
-**Servidor**: uma sessão por `client_id`:
-
-| Campo | Descrição |
-|---|---|
-| `saida` | stream de escrita do socket do cliente |
-| `pk` | chave pública X25519 do cliente (32B) |
-| `seqRecv` | último `seq_no` recebido do cliente (inicia em -1) |
-| `seqAdmin` | próximo `seq_no` das mensagens administrativas (inicia em 0) |
-| `saltHandshake` | salt de 16B gerado no handshake |
-
-**Cliente**: um objeto `Par` por cliente remoto:
-
-| Campo | Descrição |
-|---|---|
-| `publicaPeer` | chave pública X25519 do peer |
-| `enviarChave` / `receberChave` | chaves AES-128 derivadas via HKDF |
-| `proximoSeq` / `ultimoRecebido` | contadores de envio e de recebimento (anti-replay) |
-| `ivEnviar` / `ivReceber` | IV base de cada direção |
+1. O cliente estabelece TLS 1.3 e verifica o certificado e o hostname do servidor pela confiança padrão do Java.
+2. O usuário faz login Google no navegador. O servidor valida a assinatura e os campos do ID Token antes de liberar a sessão.
+3. O handshake do TP3 registra a chave pública X25519 e verifica a assinatura RSA do servidor dentro do canal TLS.
+4. Os clientes derivam chaves E2E com X25519 e HKDF-SHA256 e trocam mensagens usando AES-128-GCM.
 
 ## Requisitos
 
-- JDK 21 ou superior (`java`, `javac` e `keytool` no PATH)
+- JDK 21 ou superior, com `java`, `javac` e `keytool` disponíveis.
+- `curl` para baixar Gson na primeira compilação.
+- Internet para o login Google e consulta às chaves públicas do Google.
+- Credencial OAuth Google do tipo **Desktop app**.
+- Certificado Let's Encrypt e sua chave privada em PKCS12 (`.p12` ou `.pfx`).
 
-## Instalação
+## Certificados
 
-Gere o par de chaves RSA do servidor (`server.p12`) e o certificado (`server.crt`) e compile o projeto:
+A emissão do certificado TLS é feita **antes da execução da aplicação**, usando um cliente ACME. O código Java carrega um arquivo existente; ele não solicita nem baixa certificados do Let's Encrypt.
 
-**Windows (PowerShell)**
+No Windows, uma opção é o [Posh-ACME com o plugin DuckDNS](https://poshac.me/docs/latest/Plugins/DuckDNS/). A validação DNS-01 comprova o controle do endereço por um registro TXT no DNS público. O Posh-ACME gera um `fullchain.pfx` contendo chave privada e cadeia. Copie esse arquivo para o computador do servidor, por exemplo com o nome `tls-letsencrypt.p12`. Nesse caso, a troca de extensão não exige conversão: o conteúdo já é PKCS12. A senha é a escolhida na emissão/exportação.
+
+| Arquivo | Finalidade |
+|---|---|
+| `tls-letsencrypt.p12` | Certificado e chave privada do transporte TLS. Somente no servidor. |
+| `server.p12` | Chave RSA e certificado usados nas assinaturas do protocolo TP3. Somente no servidor. |
+| `server.crt` | Certificado público de assinatura do TP3, distribuído aos clientes por canal confiável. |
+
+Para criar `server.p12` e `server.crt` uma única vez, defina `RELAY_KEYSTORE_PASSWORD` e execute `scripts/setup.bat` no Windows ou `bash scripts/setup.sh` no Linux/macOS. Preserve os arquivos existentes; substituir `server.p12` exige atualizar `server.crt` nos clientes.
+
+Após renovar o certificado TLS, atualize o arquivo configurado no servidor e reinicie o processo.
+
+## Configuração
+
+Defina as variáveis no ambiente de cada terminal. [.env.example](.env.example) é uma referência; a aplicação não carrega esse arquivo automaticamente.
+
+| Variável | Onde usar |
+|---|---|
+| `GOOGLE_OAUTH_CLIENT_ID` | Servidor e clientes, com o mesmo valor. |
+| `GOOGLE_OAUTH_CLIENT_SECRET` | Cliente, quando exigido pela credencial Google. |
+| `RELAY_KEYSTORE_PASSWORD` | Senha de `server.p12`, no servidor e no setup. |
+| `RELAY_TLS_KEYSTORE` | Caminho do arquivo PKCS12 TLS, no servidor. |
+| `RELAY_TLS_KEYSTORE_PASSWORD` | Senha desse arquivo TLS, no servidor. |
+
+Configure a credencial Google como Desktop app, compatível com o callback local utilizado pelo cliente. Se a aplicação Google estiver em modo de teste, autorize as contas que poderão fazer login.
+
+## Compilação
+
+Windows/PowerShell:
 
 ```powershell
-$env:RELAY_KEYSTORE_PASSWORD = 'sua-senha'
-.\scripts\setup.bat
 .\scripts\compilar.bat
 ```
 
-**Linux / macOS**
+Linux/macOS:
 
 ```bash
-export RELAY_KEYSTORE_PASSWORD='sua-senha'
-bash scripts/setup.sh
 bash scripts/compilar.sh
 ```
 
-O `setup` só precisa ser executado uma vez e não sobrescreve chaves existentes. As classes compiladas ficam em `out/`.
+As classes e Gson ficam em `out/`. Os scripts de execução incluem a dependência no classpath.
 
-## Uso
+## Execução no Windows
 
-**Servidor** (a variável `RELAY_KEYSTORE_PASSWORD` precisa estar definida):
+Os exemplos usam `mensageria-da-equipe.duckdns.org`. Use sempre o hostname presente no certificado TLS. Inicie servidor e clientes em terminais separados, a partir da pasta do projeto.
 
-```bash
-java -cp out Servidor [porta] [keystore]
+### Servidor
+
+```powershell
+$senhaRsa = Read-Host 'Senha do server.p12' -AsSecureString
+$env:RELAY_KEYSTORE_PASSWORD = [System.Net.NetworkCredential]::new('', $senhaRsa).Password
+
+$senhaTls = Read-Host 'Senha do certificado TLS' -AsSecureString
+$env:RELAY_TLS_KEYSTORE_PASSWORD = [System.Net.NetworkCredential]::new('', $senhaTls).Password
+$env:RELAY_TLS_KEYSTORE = (Resolve-Path '.\tls-letsencrypt.p12').Path
+
+$env:GOOGLE_OAUTH_CLIENT_ID = Read-Host 'Client ID Google'
+.\scripts\executar.bat Servidor 5555 server.p12
 ```
 
-Os padrões são a porta `5555` e o keystore `server.p12`.
+### Cliente
 
-**Cliente:**
+Execute o bloco em cada terminal de cliente:
 
-```bash
-java -cp out Cliente [host] [porta] [certificado] [client_id]
+```powershell
+$env:GOOGLE_OAUTH_CLIENT_ID = Read-Host 'Client ID Google'
+$segredoGoogle = Read-Host 'Client secret Google, ou Enter se não houver' -AsSecureString
+$env:GOOGLE_OAUTH_CLIENT_SECRET = [System.Net.NetworkCredential]::new('', $segredoGoogle).Password
+
+.\scripts\executar.bat Cliente mensageria-da-equipe.duckdns.org 5555 server.crt
 ```
 
-Os padrões são `localhost`, `5555` e `server.crt`. Se `client_id` for omitido, um UUID v4 novo é gerado. Informar um UUID anterior permite reconectar com a mesma identidade, sempre com chaves e salts novos.
+O cliente mostra o protocolo e a cipher suite negociados, o emissor e a validade do certificado TLS. Depois abre o navegador para login Google e informa o UUID da sessão autenticada.
 
-Para conectar a partir de outra máquina, o `server.crt` deve ser copiado por um canal confiável. O certificado recebido pela rede nunca é aceito sem o arquivo pinado.
+No Linux/macOS, exporte as mesmas variáveis e execute `bash scripts/executar.sh Servidor 5555 server.p12` ou `bash scripts/executar.sh Cliente mensageria-da-equipe.duckdns.org 5555 server.crt`.
 
-> No Windows, execute `chcp 65001` no terminal (ou use `java -Dstdout.encoding=UTF-8 ...`) para exibir corretamente os caracteres acentuados.
+### Servidor e clientes no mesmo computador
 
-### Comandos do cliente
-
-| Comando | Descrição |
-|---|---|
-| `lista` | Lista os clientes conectados |
-| `enviar <UUID> <texto>` | Envia uma mensagem cifrada ao cliente indicado |
-| `teste-bitflip <UUID> <texto>` | Envia um frame com a tag GCM adulterada, que o destinatário rejeita |
-| `teste-replay <UUID> <texto>` | Envia o mesmo frame duas vezes: o destinatário aceita o primeiro e rejeita o segundo |
-| `teste-framing` | Envia um prefixo de tamanho inválido, e o servidor encerra a conexão |
-| `sair` | Encerra o cliente |
-
-### Exemplo
+Configure a resolução local do nome certificado para `127.0.0.1`. No Windows, acrescente ao arquivo `C:\Windows\System32\drivers\etc\hosts`, com permissão de administrador:
 
 ```text
-$ java -cp out Cliente
-Conexão autenticada com o servidor. Seu client_id: 1d2c...-...
-Novo cliente: 7f3a...-...
-enviar 7f3a...-... olá!
-Mensagem E2E enviada (79 bytes cifrados no frame).
+127.0.0.1 mensageria-da-equipe.duckdns.org
 ```
 
-O servidor registra apenas o evento de relay, com o remetente, o destinatário e o tamanho do frame:
+Esse mapeamento direciona a conexão local. A comprovação de controle feita na emissão do certificado usa o DNS público. Em computadores diferentes, o nome deve resolver para o IP alcançável do computador que executa o servidor.
 
-```text
-Relay 1d2c...-... -> 7f3a...-...: 79 B
-```
+## Uso e demonstrações
 
-## Testes
-
-```bash
-java -cp out TestesSeguranca
-```
-
-| Teste | Verifica |
+| Comando no cliente | Ação |
 |---|---|
-| Chaves X25519 raw | chaves públicas com 32 bytes |
-| ECDH | segredo idêntico nas duas pontas |
-| AES-GCM ida e volta | o destinatário decifra nos dois sentidos |
-| Anti-replay | frame repetido rejeitado |
-| Bitflip | tag adulterada rejeitada |
-| Contador após bitflip | rejeição não altera o estado de recebimento |
-| Framing inválido | tamanho acima do limite rejeitado |
-| Framing truncado | frame incompleto rejeitado |
-| RSA-PSS | assinatura válida aceita e material alterado rejeitado |
+| `lista` | Lista os UUIDs dos outros clientes conectados. |
+| `enviar <UUID> <texto>` | Envia uma mensagem E2E. |
+| `teste-bitflip <UUID> <texto>` | Adultera a tag GCM para demonstrar a rejeição pelo destinatário. |
+| `teste-replay <UUID> <texto>` | Envia o mesmo frame duas vezes para demonstrar a rejeição da repetição. |
+| `teste-framing` | Envia tamanho inválido e encerra a conexão. |
+| `sair` | Encerra o cliente. |
 
-## Estrutura do projeto
+Para demonstrar, conecte dois clientes, faça os logins e troque mensagens nos dois sentidos. Use os comandos de adulteração e replay; deixe o framing por último, pois ele desconecta. Uma conexão com hostname diferente do certificado deve falhar no handshake TLS, antes do login.
 
-```text
-src/
-├── Servidor.java          # relay: handshake, sessões, distribuição de chaves e encaminhamento
-├── Cliente.java           # CLI: validação do servidor, envio e recebimento
-├── Par.java               # estado E2E por peer: chaves, contadores e IVs
-├── Criptografia.java      # X25519, HKDF-SHA256, RSA-PSS e AES-128-GCM
-├── Protocolo.java         # framing TCP, tipos de frame e limites
-└── TestesSeguranca.java   # testes automatizados
-scripts/
-├── setup.sh / setup.bat         # geração do keystore e do certificado
-└── compilar.sh / compilar.bat   # compilação
-```
+## Segurança e limites
 
-## Parâmetros e limites
+O servidor valida o ID Token pelas JWKS do Google, incluindo emissor, audiência, expiração, emissão, nonce e e-mail verificado. A chave privada X25519 permanece no cliente; o destinatário verifica a tag GCM e o contador anti-replay de cada par.
 
-| Parâmetro | Valor |
-|---|---|
-| Curva ECDHE | X25519 (chaves raw de 32 bytes) |
-| Chave RSA do servidor | 3072 bits, certificado válido por 365 dias |
-| Salt | 16 bytes |
-| Nonce | 12 bytes |
-| Texto claro por mensagem | até 4096 bytes (UTF-8) |
-| Tamanho máximo de frame | 16384 bytes |
-| Clientes simultâneos | 100 (conexões excedentes ou com `client_id` duplicado são recusadas) |
-| Timeout do handshake | 10 segundos |
+Chaves privadas, keystores e credenciais não são versionados. O servidor registra eventos e metadados de roteamento, sem registrar o conteúdo das mensagens. TLS protege o transporte, mas IPs e padrões de tráfego continuam observáveis.
 
-## Segurança
-
-- **Chaves privadas:** a chave privada X25519 do cliente nunca sai do processo. O `server.p12` contém a chave RSA do servidor e não deve ser versionado nem distribuído.
-- **Logs:** o servidor registra apenas conexões, desconexões, `client_id`, tamanhos de frame e motivos de rejeição. Chaves, segredos, salts, nonces e conteúdo de mensagens nunca são registrados.
-- **Reconexão:** ao desconectar, a sessão é removida e os demais clientes são notificados. Uma nova conexão sempre executa o handshake completo com chaves, salts e contadores novos.
-
-### Limitações
-
-- Apenas o servidor é autenticado. Os clientes confiam nas chaves públicas distribuídas pelo servidor autenticado.
-- Não há persistência de mensagens, histórico nem rotação periódica de chaves dentro de uma mesma sessão.
+O limite é de 100 sessões e 4096 bytes UTF-8 por mensagem. Não há persistência de mensagens nem rotação periódica das chaves E2E. Os clientes confiam na distribuição de chaves públicas pelo servidor.

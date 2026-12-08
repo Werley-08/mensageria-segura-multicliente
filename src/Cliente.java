@@ -1,6 +1,6 @@
 import java.io.*;
-import java.net.Socket;
 import java.nio.ByteBuffer;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.security.*;
@@ -9,21 +9,26 @@ import java.security.cert.X509Certificate;
 import java.util.*;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicBoolean;
+import javax.net.ssl.SSLSocket;
+import javax.net.ssl.SSLSocketFactory;
 
 public final class Cliente {
-    private final UUID id;
+    private UUID id;
     private final Map<UUID, Par> pares = new ConcurrentHashMap<>();
     private final AtomicBoolean conectado = new AtomicBoolean(true);
     private final KeyPair efemero;
     private final X509Certificate certificadoPinado;
     private byte[] saltHandshake;
     private long ultimoSeqAdmin = -1;
-    private Socket socket;
     private DataOutputStream saida;
+    private Auth auth;
 
-    Cliente(String arquivoCertificado, UUID id) throws Exception {
-        if (id.version() != 4) throw new IllegalArgumentException("O client_id deve ser UUID v4");
-        this.id = id;
+    // O token fica somente em memória e nunca faz parte de logs ou de PEER_ONLINE.
+    private record Auth(String idToken, IdentidadeGoogle identidade) {
+        @Override public String toString() { return "Auth[credenciais omitidas]"; }
+    }
+
+    Cliente(String arquivoCertificado) throws Exception {
         efemero = Criptografia.gerarX25519();
         try (InputStream in = Files.newInputStream(Path.of(arquivoCertificado))) {
             certificadoPinado = (X509Certificate) CertificateFactory.getInstance("X.509").generateCertificate(in);
@@ -36,9 +41,9 @@ public final class Cliente {
         String host = args.length > 0 ? args[0] : "localhost";
         int porta = args.length > 1 ? Integer.parseInt(args[1]) : 5555;
         String crt = args.length > 2 ? args[2] : "server.crt";
-        UUID id = args.length > 3 ? UUID.fromString(args[3]) : UUID.randomUUID();
+        if (args.length > 3) throw new IllegalArgumentException("O servidor atribui o client_id após o login.");
         try {
-            new Cliente(crt, id).executar(host, porta);
+            new Cliente(crt).executar(host, porta);
         } catch (GeneralSecurityException e) {
             System.err.println("Falha na autenticação do servidor: " + e.getMessage());
             System.exit(1);
@@ -49,12 +54,38 @@ public final class Cliente {
     }
 
     private void executar(String host, int porta) throws Exception {
-        try (Socket s = new Socket(host, porta);
+        try (SSLSocket s = (SSLSocket) SSLSocketFactory.getDefault().createSocket(host, porta);
              DataInputStream entrada = new DataInputStream(new BufferedInputStream(s.getInputStream()));
              DataOutputStream out = new DataOutputStream(new BufferedOutputStream(s.getOutputStream()));
              Scanner terminal = new Scanner(System.in, java.nio.charset.StandardCharsets.UTF_8)) {
-            socket = s;
             saida = out;
+            s.setSoTimeout(10000);
+            Tls.configurar(s);
+            s.startHandshake();
+            System.out.println("Canal estabelecido: " + s.getSession().getProtocol()
+                    + " / " + s.getSession().getCipherSuite());
+            X509Certificate certificadoTls = (X509Certificate) s.getSession().getPeerCertificates()[0];
+            System.out.println("Servidor TLS verificado: " + host);
+            System.out.println("Certificado emitido por: " + certificadoTls.getIssuerX500Principal());
+            System.out.println("Certificado válido até: " + certificadoTls.getNotAfter().toInstant());
+            byte[] desafio = Protocolo.ler(entrada);
+            if (desafio.length != 44 || desafio[0] != Protocolo.AUTH_CHALLENGE)
+                throw new IOException("Desafio de autenticação inválido.");
+            String nonce = new String(desafio, 1, desafio.length - 1, StandardCharsets.US_ASCII);
+            if (!nonce.matches("[A-Za-z0-9_-]{43}")) throw new IOException("Nonce de autenticação inválido.");
+            String token = LoginGoogle.autenticar(nonce);
+            Protocolo.enviar(out, Protocolo.montar(Protocolo.AUTH_TOKEN, token.getBytes(StandardCharsets.US_ASCII)));
+            s.setSoTimeout(20000);
+            byte[] ok;
+            try {
+                ok = Protocolo.ler(entrada);
+            } catch (EOFException e) {
+                throw new IOException("O servidor encerrou a conexão durante a autenticação Google.", e);
+            }
+            Protocolo.SessaoAutenticada sessao = Protocolo.lerAuthOk(ok);
+            id = sessao.id();
+            auth = new Auth(token, sessao.identidade());
+            System.out.println("Login Google confirmado para: " + auth.identidade().email());
             s.setSoTimeout(10000);
             byte[] pk = Criptografia.publicaRaw(efemero.getPublic());
             byte[] hello = ByteBuffer.allocate(1 + 16 + 32).put(Protocolo.HELLO)
@@ -128,6 +159,7 @@ public final class Cliente {
         } finally {
             conectado.set(false);
             pares.clear();
+            auth = null;
         }
     }
 
